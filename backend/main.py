@@ -61,7 +61,7 @@ async def lifespan(app: FastAPI):
         await shutdown_ios()
 
 
-app = FastAPI(title="smart-ai-bot", version="1.1.1", lifespan=lifespan)
+app = FastAPI(title="smart-ai-bot", version="1.1.5", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

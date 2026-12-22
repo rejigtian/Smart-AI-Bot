@@ -4,6 +4,32 @@ All notable changes to Smart-AI-Bot are documented here.
 
 ---
 
+## v1.1.5
+
+### Fewer planning calls for mobile UI tests
+
+Write a test in plain language, run it on a real phone, and inspect each step in a visual replay. For example, open Settings, tap Wi-Fi, and verify that the network list appears.
+
+- Short checkpoints keep prior context without sending it back through planning. A controlled three-checkpoint test reduced extra planning calls from two to zero and kept all three verification calls.
+- When a progress bar appears, the agent checks again after 400 ms and refreshes the screenshot and UI tree together.
+- Reading project knowledge and saving notes no longer add a screen-settling delay.
+
+**Upgrade the backend to get these changes.** Existing Android clients can stay installed. On a fresh self-hosted instance, register the first workspace account and configure your model provider. Public sign-up closes by default after the first account.
+
+[Quick start](https://github.com/rejigtian/Smart-AI-Bot#quick-start) · [中文文档](https://github.com/rejigtian/Smart-AI-Bot/blob/main/README.zh-CN.md)
+
+### 中文说明
+
+用自然语言写下测试步骤，在真机上执行，最后逐步回看截图和操作记录。这一版主要减少了规划请求和等待时间。
+
+- 三个短检查点的模拟测试中，额外规划调用从 2 次降到 0 次，保留全部 3 次结果核验。
+- 检测到进度条后，先等 400 毫秒再检查。加载后同时更新截图和控件树。
+- 查询知识库、记录信息后不再额外等待页面变化。
+
+升级后端即可使用这些优化，现有 Android 客户端无需重装。首次自托管部署时，请先注册工作区账号并配置模型。注册首个账号后，默认关闭公开注册。
+
+---
+
 ## v1.1.3
 
 **English**
