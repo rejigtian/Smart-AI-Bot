@@ -258,7 +258,26 @@ _POST_ACTION_DELAYS: dict = {
     "tap": 0.9,
 }
 # Actions that are nearly instantaneous (no screen change expected)
-_FAST_ACTIONS = frozenset({"input_text", "press_key", "scroll", "swipe", "wait"})
+_FAST_ACTIONS = frozenset({"input_text", "press_key", "scroll", "swipe"})
+
+
+# These tools do not change the screen. A wait already observes its own delay.
+_NO_SETTLE = frozenset({
+    "wait", "list_packages", "remember", "request_screenshot",
+    "search_knowledge", "read_knowledge", "search_source", "read_source", "glob_source",
+})
+
+
+def _settle_delay(actions: list[str], default: float) -> float:
+    if default <= 0:
+        return 0.0
+    changes = [name for name in actions if name not in _NO_SETTLE]
+    if not changes:
+        return 0.0
+    slow = max(_POST_ACTION_DELAYS.get(name, 0.0) for name in changes)
+    if slow:
+        return slow
+    return 0.3 if all(name in _FAST_ACTIONS for name in changes) else default
 
 
 @dataclass
@@ -319,7 +338,9 @@ class TestCaseAgent:
         language: str = "",  # AI output language; defaults to the global setting
         login_context=None,
         target_package: str = "",  # the app under test — tell the agent which app to launch
+        previous_context: str = "",
     ):
+        self.previous_context = previous_context
         self.login_context = login_context
         self.device = device
         self.platform = getattr(device, "platform", "android")
@@ -495,6 +516,13 @@ class TestCaseAgent:
             )
         return f"Unknown tool: {fn_name}"
 
+    async def _read_ui_state(self) -> tuple[str, list]:
+        try:
+            return await self.device.get_ui_state()
+        except Exception as exc:
+            await self._log(f"UI state fetch failed (screenshot only): {exc}")
+            return "", []
+
     async def _retrieve_kb(self, query: str) -> tuple[str, str]:
         """Retrieve knowledge with project-CLI preference and local fallback.
 
@@ -551,10 +579,61 @@ class TestCaseAgent:
 
     async def _run(self, case: TestCaseData) -> CaseResult:
         self._kb_audit_logs = []
+        await self._log(f"▶ Starting: {case.path} | expected: {case.expected}")
+        # ── User-defined checkpoints (strict) ────────────────────────
+        # When the test author provided explicit (action → expected) pairs
+        # in the source file, treat each pair as a SubGoal and run them
+        # with strict failure semantics (first miss = case fails).  We
+        # skip the LLM planner here on purpose: the author already chose
+        # the granularity.
+        if getattr(case, "steps", None):
+            from agent.planner import SubGoal
+            from agent.subagent import run_with_subagents
+            await self._log(
+                f"  ✅ {len(case.steps)} user-defined checkpoints — strict mode"
+            )
+            cp_subgoals = [
+                SubGoal(
+                    index=i + 1,
+                    description=s.action,
+                    success_criteria=s.expected,
+                    expected_steps=5,
+                )
+                for i, s in enumerate(case.steps)
+            ]
+            return await run_with_subagents(self, case, cp_subgoals, strict=True)
+
+        # ── Subagent routing (Phase 2) ───────────────────────────────
+        # Complex tasks are decomposed into SubGoals, each executed by an
+        # isolated sub-agent with its own AgentMemory (Hermes-style).
+        # Skipped in batch mode: each batch leaf is a small, single-page check
+        # and should NOT be re-decomposed (that over-thinks + re-navigates).
+        try:
+            subgoals = (
+                await generate_subgoals(
+                    case.path, case.expected,
+                    self.provider, self.model,
+                    self.api_key, self.api_base,
+                    fallbacks=self.fallbacks,
+                    language=self.language,
+                    platform=self.platform,
+                )
+                if self.allow_subagents else None
+            )
+            if subgoals and len(subgoals) >= 2:
+                from agent.subagent import run_with_subagents
+                return await run_with_subagents(self, case, subgoals)
+        except Exception as e:
+            await self._log(f"  Subagent routing skipped: {e}")
+
+        # Only the executing agent needs knowledge and reference examples.
+        # Keep previous results out of the planner's complexity heuristic and KB query.
         goal = (
             f"Test context: {case.path}\n"
             f"Expected result to verify: {case.expected}"
         )
+        if self.previous_context:
+            goal = f"[Previous context: {self.previous_context}]\n\n{goal}"
         ref_message = ""
         if self._reference_examples:
             ref_lines = [
@@ -610,57 +689,10 @@ class TestCaseAgent:
                 + kb_raw
             )
 
-        await self._log(f"▶ Starting: {case.path} | expected: {case.expected}")
         if kb_message:
             await self._log(f"  📚 KB loaded ({len(kb_message)} chars): {kb_log}")
         else:
             await self._log(f"  📚 KB lookup: {kb_log}")
-
-        # ── User-defined checkpoints (strict) ────────────────────────
-        # When the test author provided explicit (action → expected) pairs
-        # in the source file, treat each pair as a SubGoal and run them
-        # with strict failure semantics (first miss = case fails).  We
-        # skip the LLM planner here on purpose: the author already chose
-        # the granularity.
-        if getattr(case, "steps", None):
-            from agent.planner import SubGoal
-            from agent.subagent import run_with_subagents
-            await self._log(
-                f"  ✅ {len(case.steps)} user-defined checkpoints — strict mode"
-            )
-            cp_subgoals = [
-                SubGoal(
-                    index=i + 1,
-                    description=s.action,
-                    success_criteria=s.expected,
-                    expected_steps=5,
-                )
-                for i, s in enumerate(case.steps)
-            ]
-            return await run_with_subagents(self, case, cp_subgoals, strict=True)
-
-        # ── Subagent routing (Phase 2) ───────────────────────────────
-        # Complex tasks are decomposed into SubGoals, each executed by an
-        # isolated sub-agent with its own AgentMemory (Hermes-style).
-        # Skipped in batch mode: each batch leaf is a small, single-page check
-        # and should NOT be re-decomposed (that over-thinks + re-navigates).
-        try:
-            subgoals = (
-                await generate_subgoals(
-                    case.path, case.expected,
-                    self.provider, self.model,
-                    self.api_key, self.api_base,
-                    fallbacks=self.fallbacks,
-                    language=self.language,
-                    platform=self.platform,
-                )
-                if self.allow_subagents else None
-            )
-            if subgoals and len(subgoals) >= 2:
-                from agent.subagent import run_with_subagents
-                return await run_with_subagents(self, case, subgoals)
-        except Exception as e:
-            await self._log(f"  Subagent routing skipped: {e}")
 
         # ── Planner (Phase 1 fallback for moderately complex tasks) ──
         plan_message = ""
@@ -747,56 +779,61 @@ class TestCaseAgent:
 
                 # ── Perception ────────────────────────────────────────────────
                 _t0 = time.monotonic()
-                img_bytes = None
-                last_err = None
-                attempt = 0
-                while attempt < 3:  # initial + 2 retries (disconnect waits don't count)
-                    try:
-                        img_bytes = await self.device.screenshot()
-                        break
-                    except Exception as e:
-                        last_err = e
-                        # Device dropped — on aggressive OEMs (MIUI) the backgrounded
-                        # Portal's main thread is frozen, so its reconnect timer is
-                        # delayed and reconnection can take ~2 min. Wait that long
-                        # instead of failing the case; a reconnect doesn't consume a
-                        # retry attempt.
-                        if "not connected" in str(e).lower() and hasattr(self.device, "wait_until_connected"):
-                            await self._log("Device dropped — waiting up to 150s for reconnect…")
-                            if await self.device.wait_until_connected(150.0):
-                                await self._log("Device reconnected — retrying screenshot")
-                                continue
-                            await self._log("Device did not reconnect within 150s — giving up")
-                            break
-                        attempt += 1
-                        if attempt < 3:
-                            await self._log(f"Screenshot failed ({e}) — retry {attempt}/2 after 2s")
-                            await asyncio.sleep(2.0)
-                        else:
-                            await self._log(f"Screenshot failed after 3 attempts: {e}")
-                if img_bytes is None:
-                    return CaseResult(
-                        status="error", reason=f"Screenshot failed: {last_err}",
-                        steps=steps, log="\n".join(log_lines),
-                        step_logs=step_logs_list,
-                    )
-                last_screenshot_b64 = base64.b64encode(img_bytes).decode()
-                resized_bytes, img_w, img_h = _resize_screenshot(img_bytes)
-
-                ui_text = ""
-                _ui_elements: list = []
-                try:
-                    ui_text, _ui_elements = await self.device.get_ui_state()
-                    if "ProgressBar" in ui_text:
-                        await self._log("  ⏳ Loading detected — waiting 2s…")
-                        await asyncio.sleep(2.0)
+                for capture in range(2):
+                    img_bytes = None
+                    last_err = None
+                    attempt = 0
+                    while attempt < 3:  # initial + 2 retries (disconnect waits don't count)
                         try:
-                            ui_text, _ui_elements = await self.device.get_ui_state()
-                        except Exception:
-                            pass
-                except Exception as e:
-                    await self._log(f"UI state fetch failed (screenshot only): {e}")
+                            img_bytes = await self.device.screenshot()
+                            break
+                        except Exception as e:
+                            last_err = e
+                            # Device dropped — on aggressive OEMs (MIUI) the backgrounded
+                            # Portal's main thread is frozen, so its reconnect timer is
+                            # delayed and reconnection can take ~2 min. Wait that long
+                            # instead of failing the case; a reconnect doesn't consume a
+                            # retry attempt.
+                            if "not connected" in str(e).lower() and hasattr(self.device, "wait_until_connected"):
+                                await self._log("Device dropped — waiting up to 150s for reconnect…")
+                                if await self.device.wait_until_connected(150.0):
+                                    await self._log("Device reconnected — retrying screenshot")
+                                    continue
+                                await self._log("Device did not reconnect within 150s — giving up")
+                                break
+                            attempt += 1
+                            if attempt < 3:
+                                await self._log(f"Screenshot failed ({e}) — retry {attempt}/2 after 2s")
+                                await asyncio.sleep(2.0)
+                            else:
+                                await self._log(f"Screenshot failed after 3 attempts: {e}")
+                    if img_bytes is None:
+                        return CaseResult(
+                            status="error", reason=f"Screenshot failed: {last_err}",
+                            steps=steps, log="\n".join(log_lines),
+                            step_logs=step_logs_list,
+                        )
+                    # Overlap local image work with the state RPC, never two device commands.
+                    (resized_bytes, img_w, img_h), (ui_text, _ui_elements) = await asyncio.gather(
+                        asyncio.to_thread(_resize_screenshot, img_bytes),
+                        self._read_ui_state(),
+                    )
 
+                    if capture or "ProgressBar" not in ui_text:
+                        break
+                    # A state-only probe avoids repeated screenshot throttling.
+                    # Always refresh the image and indices together after loading.
+                    await self._log("  ⏳ Loading detected — checking for readiness…")
+                    await asyncio.sleep(0.4)
+                    probe_start = time.monotonic()
+                    try:
+                        probe, _ = await asyncio.wait_for(self._read_ui_state(), timeout=1.6)
+                    except asyncio.TimeoutError:
+                        continue  # The probe used up the remaining settle budget.
+                    if not probe or "ProgressBar" in probe:
+                        await asyncio.sleep(max(0.0, 1.6 - (time.monotonic() - probe_start)))
+
+                last_screenshot_b64 = base64.b64encode(img_bytes).decode()
                 if hasattr(self.device, 'set_model_image_size'):
                     self.device.set_model_image_size(img_w, img_h)
 
@@ -835,7 +872,8 @@ class TestCaseAgent:
                     or _force_screenshot_next
                 )
                 if will_send_image:
-                    annotated = _annotate_screenshot(
+                    annotated = await asyncio.to_thread(
+                        _annotate_screenshot,
                         resized_bytes, _ui_elements,
                         self.device.screen_width, self.device.screen_height,
                     )
@@ -1096,7 +1134,6 @@ class TestCaseAgent:
                 _t2 = time.monotonic()
                 done_result: Optional[CaseResult] = None
                 tool_results = []
-                dispatched_names: list[str] = []
 
                 for tc in tool_calls:
                     fn_name = tc.function.name
@@ -1162,7 +1199,7 @@ class TestCaseAgent:
                             # Re-capture screenshot after waiting (toast should be visible now)
                             try:
                                 fresh_bytes = await self.device.screenshot()
-                                resized_fresh, _, _ = _resize_screenshot(fresh_bytes)
+                                resized_fresh, _, _ = await asyncio.to_thread(_resize_screenshot, fresh_bytes)
                                 _step_screenshot_b64 = base64.b64encode(resized_fresh).decode()
                                 last_screenshot_b64 = base64.b64encode(fresh_bytes).decode()
                             except Exception:
@@ -1276,7 +1313,6 @@ class TestCaseAgent:
                         if not result_text.startswith("ERROR"):
                             await self._log(f"    ↳ {result_text}")
                         memory.record_action(steps, fn_name, args, result_text)
-                        dispatched_names.append(fn_name)
 
                         # Capture one transient screenshot shortly after tap to
                         # preserve short-lived UI (toasts, floating +N, flash).
@@ -1287,9 +1323,10 @@ class TestCaseAgent:
                             try:
                                 await asyncio.sleep(0.35)  # toast window sweet spot
                                 transient_bytes = await self.device.screenshot()
-                                resized_t, _, _ = _resize_screenshot(transient_bytes)
+                                resized_t, _, _ = await asyncio.to_thread(_resize_screenshot, transient_bytes)
                                 if _ui_elements:
-                                    annotated_t = _annotate_screenshot(
+                                    annotated_t = await asyncio.to_thread(
+                                        _annotate_screenshot,
                                         resized_t, _ui_elements,
                                         self.device.screen_width, self.device.screen_height,
                                     )
@@ -1346,19 +1383,9 @@ class TestCaseAgent:
 
                 memory.prev_ui_text = ui_text
                 steps += 1
-                if self.step_delay > 0:
-                    # Slow actions (app launch, back) need more time to settle;
-                    # fast actions (type, scroll) need almost none.
-                    slow = max(
-                        (_POST_ACTION_DELAYS.get(n, 0.0) for n in dispatched_names),
-                        default=0.0,
-                    )
-                    if slow:
-                        await asyncio.sleep(slow)
-                    elif dispatched_names and all(n in _FAST_ACTIONS for n in dispatched_names):
-                        await asyncio.sleep(0.3)
-                    else:
-                        await asyncio.sleep(self.step_delay)
+                delay = _settle_delay([tc.function.name for tc in tool_calls], self.step_delay)
+                if delay:
+                    await asyncio.sleep(delay)
 
         except Exception as e:
             await self._log(f"Unexpected error: {e}")

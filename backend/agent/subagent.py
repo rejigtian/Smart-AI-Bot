@@ -80,12 +80,8 @@ async def run_with_subagents(
 
         # Build sub-case: the subgoal description becomes the "path",
         # success_criteria becomes the "expected"
-        sub_path = sg.description
-        if prev_summary:
-            sub_path = f"[Previous context: {prev_summary}]\n\nCurrent task: {sg.description}"
-
         sub_case = TestCaseData(
-            path=sub_path,
+            path=sg.description,
             expected=sg.success_criteria or case.expected,
         )
 
@@ -115,6 +111,7 @@ async def run_with_subagents(
             target_package=agent.target_package,
             # sub-goal 已经是分解后的最小单元，禁止再递归分解（否则无限套娃）
             allow_subagents=False,
+            previous_context=prev_summary,
         )
 
         # Execute sub-goal in isolated context
